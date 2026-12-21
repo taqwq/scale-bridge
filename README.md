@@ -3,6 +3,10 @@
 Xiaomi Smart Scale S200（MJTZC02YM）に乗ると、体重を PC に記録して Gmail で自分宛てに送る、
 Windows の常駐プログラム。Xiaomi Home アプリは使わない。Muse の Space はこのメールを読む。
 
+動作を確かめたのは、S200 が 1 台（`xiaomi.scales.ms114`、製品 ID 0x4DCC）と Windows 11 の PC 1 台だけ。
+Xiaomi の公式のものではない。体重計とのやりとりは公開情報と実機の観察によるもので、
+体重計のファームウェアや Xiaomi 側の変更で動かなくなることがある。
+
 ## 動き
 
 1. 体重計は、体重が確定すると暗号化した電波（BLE の MiBeacon）を 1 秒ほど出す。
@@ -98,3 +102,13 @@ uv run pytest -q
 ```
 
 合成した暗号化パケットで、復号、重複排除、送信失敗からの送り直し、スキャンの立て直し、たまった記録の読み取りを確かめる。
+
+## ライセンスと参考にしたもの
+
+MIT License（`LICENSE`）。
+
+- 復号とクラウドの呼び出し: [xiaomi-ble](https://github.com/Bluetooth-Devices/xiaomi-ble)（Apache-2.0）を部品として使う
+- QR ログインの手順: [Xiaomi-cloud-tokens-extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor)（MIT License、Copyright (c) 2020 Piotr Machowski）
+- S200 へのつなぎ方: [esp32-mirror-weight-tracker](https://github.com/kfirmaymon84/esp32-mirror-weight-tracker)
+- 命令の形: [miot-ble-sdk](https://github.com/MYHealer/miot-ble-sdk) の資料
+- 過去の体重の窓口: [xiaomi-s400](https://github.com/jonathanmullerr/xiaomi-s400)、[mi-scale-exporter-scripts](https://github.com/bgzolab/mi-scale-exporter-scripts)

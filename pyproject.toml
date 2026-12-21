@@ -3,6 +3,7 @@ name = "scale-bridge"
 version = "0.1.0"
 description = "Xiaomi Smart Scale S200 の BLE 電波を受けて体重を記録・連携する常駐プログラム"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.13"
 dependencies = [
     "aiohttp>=3.14.5",
