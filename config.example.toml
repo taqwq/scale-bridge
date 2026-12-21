@@ -1,0 +1,44 @@
+# config.toml にコピーして使う（config.toml は git に入れない）
+
+[scale]
+mac = ""        # tools/probe.py で表示された MAC（例 "AA:BB:CC:DD:EE:FF"）
+bindkey = ""    # tools/get_bindkey.py が書き込む 32 文字
+# token = ""   # 体重計にたまった記録を拾うための接続用の鍵。tools/read_offline.py --key-only が書く
+
+# [gmail] は tools/set_gmail.py が書き込む
+# [gmail]
+# address = "you@gmail.com"
+# app_password = "16 文字"
+
+# ここから下は省略してよい（書いてあるのは既定の値）
+
+# [scan]
+# mode = "passive"            # "active" にすると体重計に問い合わせながら受ける
+# silence_restart_sec = 300   # 周りの電波がこの秒数届かなければスキャンを立て直す
+
+# [dedup]
+# window_sec = 90             # 同じ人のほぼ同じ体重がこの秒数以内に続いたら 1 件にまとめる
+# tolerance_kg = 0.2
+
+# [log]
+# level = "INFO"              # 細かく見たいときは "DEBUG"
+
+# 送り先。上から順に何個でも足せる。name は送り先ごとに別の名前にする
+# （送ったかどうかを name ごとに覚えるので、あとから変えると送り直しになる）
+
+[[exporters]]
+type = "gmail"
+name = "muse"
+# to = "someone@example.com"  # 省略すると自分宛て
+# subject_prefix = "[体重]"
+
+# [[exporters]]
+# type = "csv"
+# name = "csv"
+# path = "data/weights.csv"
+# backfill = true             # 足したとき、それより前の記録もさかのぼって書く
+
+# [[exporters]]
+# type = "webhook"
+# name = "sheet"
+# url = "https://script.google.com/macros/s/XXXX/exec"
