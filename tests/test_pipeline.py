@@ -152,3 +152,143 @@ def test_mail_format():
     subject, body = format_mail(Measurement(T0, 72.8, 1, 5, id=3), "[体重]")
     assert subject == "[体重] 2026-12-22 07:00 72.80 kg"
     assert "体重: 72.80 kg" in body
+
+
+def test_config_validates_bindkey_and_token(tmp_path: Path):
+    from scale_bridge import config as config_mod
+
+    ok = tmp_path / "ok.toml"
+    ok.write_text(f'[scale]\nmac = "{MAC}"\nbindkey = "{KEY.hex()}"\ntoken = "00112233445566778899aabb"\n', "utf-8")
+    cfg = config_mod.load(ok)
+    assert cfg.scale.token == bytes.fromhex("00112233445566778899aabb")
+
+    bad_token = tmp_path / "bad_token.toml"
+    bad_token.write_text(f'[scale]\nmac = "{MAC}"\nbindkey = "{KEY.hex()}"\ntoken = "not-hex"\n', "utf-8")
+    with pytest.raises(ValueError):
+        config_mod.load(bad_token)
+
+    bad_key = tmp_path / "bad_key.toml"
+    bad_key.write_text(f'[scale]\nmac = "{MAC}"\nbindkey = "{"z" * 32}"\n', "utf-8")
+    with pytest.raises(ValueError):
+        config_mod.load(bad_key)
+
+
+def test_store_transaction_rolls_back_on_error(tmp_path: Path):
+    store = Store(tmp_path / "t.db")
+    with pytest.raises(RuntimeError):
+        with store._lock, store._tx():
+            store._db.execute(
+                "INSERT INTO measurements(measured_at, weight_kg, profile_id, frame_counter) "
+                "VALUES (?, ?, ?, ?)", (T0.isoformat(), 70.0, 1, 1))
+            raise RuntimeError("途中失敗")
+    assert store.summary()["last"] is None
+    store.close()
+
+
+def test_dispatcher_drains_more_than_batch_limit_and_parallel(tmp_path: Path):
+    dec = ScaleDecoder(MAC, KEY.hex())
+    store = Store(tmp_path / "t.db")
+    for i in range(25):
+        m = decode(dec, frame(70.0 + i * 0.1, i), T0 + timedelta(minutes=i * 5))
+        store.add_measurement(m, ["fast", "slow"], 90, 0.2)
+
+    class SlowOrFast(Exporter):
+        def __init__(self, name: str, delay: float) -> None:
+            super().__init__(name, {}, None)
+            self.delay = delay
+            self.sent: list[int] = []
+
+        async def send(self, m):
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            self.sent.append(m.id)
+
+    fast, slow = SlowOrFast("fast", 0.0), SlowOrFast("slow", 0.005)
+    d = Dispatcher(store, [fast, slow])
+
+    async def go():
+        stop = asyncio.Event()
+        task = asyncio.create_task(d.run(stop))
+        for _ in range(100):
+            if len(fast.sent) == 25 and len(slow.sent) == 25:
+                break
+            await asyncio.sleep(0.02)
+        stop.set()
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(go())
+    assert len(fast.sent) == 25 and len(slow.sent) == 25
+    assert store.summary()["pending"] == {}
+    store.close()
+
+
+def test_webhook_exporter_reuses_session_and_closes(tmp_path: Path, monkeypatch):
+    from scale_bridge.exporters import webhook as wh_mod
+    from scale_bridge.models import Measurement
+
+    created = []
+
+    class FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+    class FakeSession:
+        def __init__(self, **kw):
+            self.closed = False
+            self.posts = 0
+            created.append(self)
+
+        def post(self, *a, **kw):
+            self.posts += 1
+            return FakeResp()
+
+        async def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(wh_mod.aiohttp, "ClientSession", FakeSession)
+    exp = build(ExporterConfig("webhook", "wh", options={"url": "https://example.test"}), _config(tmp_path))
+
+    async def go():
+        m = Measurement(T0, 72.8, 1, 1, id=1)
+        await exp.send(m)
+        await exp.send(m)
+        await exp.close()
+
+    asyncio.run(go())
+    assert len(created) == 1 and created[0].posts == 2 and created[0].closed
+
+
+def test_tray_refresh_skips_redundant_updates(tmp_path: Path):
+    from scale_bridge.status import Status
+    from scale_bridge.tray import Tray
+
+    store = Store(tmp_path / "t.db")
+    status = Status(scanner="受信中")
+    tray = Tray(status, store, str(tmp_path / "a.log"), str(tmp_path), lambda: None, lambda: None)
+
+    summary_calls = 0
+    orig_summary = store.summary
+
+    def counted_summary():
+        nonlocal summary_calls
+        summary_calls += 1
+        return orig_summary()
+
+    menu_updates = 0
+    tray.store.summary = counted_summary
+
+    def count_menu():
+        nonlocal menu_updates
+        menu_updates += 1
+
+    tray.icon.update_menu = count_menu
+    tray.refresh()
+    tray.refresh()
+    assert summary_calls == 2  # 各 refresh で 1 回だけ
+    assert menu_updates == 1   # 状態が変わらない 2 回目は更新しない
+    store.close()

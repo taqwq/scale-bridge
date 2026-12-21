@@ -11,6 +11,7 @@ PC が切れていた間に乗った分は電波では受け取れないが、�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -76,15 +77,15 @@ class Session:
             await self._write(uuid, ACK)
             return head[4:]
         await self._write(uuid, RDY)
-        body = b""
+        body = bytearray()
         async with asyncio.timeout(20):
             for i in range(1, int.from_bytes(head[4:6], "little") + 1):
                 frame = await self.q[uuid].get()
                 if int.from_bytes(frame[:2], "little") != i:
                     raise RuntimeError(f"分割の番号が合いません（{i} 番目に {frame[:2].hex()}）")
-                body += frame[2:]
+                body.extend(frame[2:])
         await self._write(uuid, OK)
-        return body
+        return bytes(body)
 
     async def login(self) -> None:
         for u in (RX, TX, INFO):
@@ -119,6 +120,8 @@ class Session:
 
         k = HKDF(hashes.SHA256(), 64, mine + theirs, b"mible-login-info").derive(self.token)
         self.dev_key, self.app_key, self.dev_iv, self.app_iv = k[:16], k[16:32], k[32:36], k[36:40]
+        self._dev_cipher = AESCCM(self.dev_key, tag_length=4)
+        self._app_cipher = AESCCM(self.app_key, tag_length=4)
         if not hmac.compare_digest(proof, hmac.digest(self.dev_key, theirs + mine, hashlib.sha256)):
             raise PermissionError("接続用の鍵が体重計と合いません")
         await self._write(AUTH, bytes.fromhex("0000000a0100"))
@@ -128,7 +131,7 @@ class Session:
 
     async def send(self, plain: bytes) -> None:
         nonce = self.app_iv + bytes(4) + struct.pack("<I", self.seq)
-        ct = AESCCM(self.app_key, tag_length=4).encrypt(nonce, plain, None)
+        ct = self._app_cipher.encrypt(nonce, plain, None)
         await self._write(TX, bytes.fromhex("000000000100"))
         await self._expect(TX, RDY)
         await self._write(TX, b"\x01\x00" + struct.pack("<H", self.seq) + ct)
@@ -138,7 +141,7 @@ class Session:
     async def receive(self, timeout: float) -> bytes:
         body = await self._parcel(RX, 0, timeout)
         nonce = self.dev_iv + bytes(4) + body[:2] + bytes(2)
-        return AESCCM(self.dev_key, tag_length=4).decrypt(nonce, body[2:], None)
+        return self._dev_cipher.decrypt(nonce, body[2:], None)
 
     async def keepalive(self) -> None:
         while True:
@@ -153,8 +156,14 @@ def describe(p: bytes) -> str:
     if len(p) >= 9 and p[4] == 7:
         out, i = [f"イベント siid={p[5]} eiid={p[6] | p[7] << 8}"], 9
         for _ in range(p[8]):
+            if i + 4 > len(p):
+                out.append(f"（途中で終了: {p[i:].hex()}）")
+                break
             piid, tl = struct.unpack_from("<HH", p, i)
             kind, n = tl >> 12, tl & 0xFFF
+            if i + 4 + n > len(p):
+                out.append(f"piid={piid}（長さ不足: {p[i + 4:].hex()}）")
+                break
             v = p[i + 4:i + 4 + n]
             out.append(f"piid={piid} " + (repr(v.decode("utf-8", "replace")) if kind == 10
                                             else str(int.from_bytes(v, "little"))))
@@ -183,6 +192,8 @@ async def read_offline(client, token: bytes, log: Callable[[str], None] = logger
             log(describe(p))
     finally:
         pong.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await pong
     reply = next((p for p in got if len(p) >= 7 and p[4] == 6), None)
     if reply is None or reply[5:7] != b"\0\0":
         raise RuntimeError(f"体重計が記録の求めに応じませんでした: {[p.hex() for p in got]}")
@@ -221,23 +232,39 @@ class OfflineSync:
         self._last_adv = float("-inf")
         self._due: float | None = None
         self._tries = 0
+        self._wake = asyncio.Event()
 
     def saw_scale(self, weight: bool) -> None:
         now = time.monotonic()
         if weight:
             self._due, self._tries = now + AFTER_WEIGHT_SEC, 0
+            self._wake.set()
         elif now - self._last_adv > ASLEEP_SEC:
             self._due, self._tries = now + AFTER_WAKE_SEC, 0
+            self._wake.set()
         self._last_adv = now
 
     async def run(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
-            if self._due is not None and time.monotonic() >= self._due:
-                await self._once()
+            self._wake.clear()
+            if self._due is not None:
+                delay = self._due - time.monotonic()
+                if delay <= 0:
+                    await self._once()
+                    continue
+                timeout: float | None = delay
+            else:
+                timeout = None
+            waiter = asyncio.create_task(self._wake.wait())
+            stopper = asyncio.create_task(stop.wait())
             try:
-                await asyncio.wait_for(stop.wait(), 1)
-            except TimeoutError:
-                pass
+                await asyncio.wait({waiter, stopper}, timeout=timeout,
+                                   return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for t in (waiter, stopper):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(waiter, stopper, return_exceptions=True)
 
     async def _once(self) -> None:
         self._due = None

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 class ScaleConfig:
     mac: str
     bindkey: str
+    token: bytes | None = None
 
 
 @dataclass
@@ -58,8 +59,20 @@ def load(path: Path | None = None) -> Config:
         raw = tomllib.load(f)
 
     scale = raw.get("scale", {})
-    if not scale.get("mac") or len(scale.get("bindkey", "")) != 32:
+    bindkey = scale.get("bindkey", "")
+    if not scale.get("mac") or len(bindkey) != 32:
         raise ValueError("config.toml の [scale] に mac と 32 文字の bindkey が要ります")
+    try:
+        bytes.fromhex(bindkey)
+    except ValueError as e:
+        raise ValueError("config.toml の [scale].bindkey は 32 文字の 16 進文字列である必要があります") from e
+
+    token: bytes | None = None
+    if raw_token := scale.get("token"):
+        try:
+            token = bytes.fromhex(str(raw_token))
+        except ValueError as e:
+            raise ValueError("config.toml の [scale].token は 16 進文字列である必要があります") from e
 
     exporters = []
     for i, e in enumerate(raw.get("exporters", [])):
@@ -78,7 +91,7 @@ def load(path: Path | None = None) -> Config:
 
     paths = raw.get("paths", {})
     return Config(
-        scale=ScaleConfig(mac=scale["mac"].upper(), bindkey=scale["bindkey"].lower()),
+        scale=ScaleConfig(mac=scale["mac"].upper(), bindkey=bindkey.lower(), token=token),
         scan=ScanConfig(**raw.get("scan", {})),
         dedup=DedupConfig(**raw.get("dedup", {})),
         exporters=exporters,

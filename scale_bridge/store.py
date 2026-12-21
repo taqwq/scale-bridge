@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -34,7 +35,9 @@ CREATE TABLE IF NOT EXISTS deliveries (
     delivered_at TEXT,
     PRIMARY KEY (measurement_id, exporter)
 );
+CREATE INDEX IF NOT EXISTS measurements_measured_at ON measurements(measured_at);
 CREATE INDEX IF NOT EXISTS deliveries_due ON deliveries(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS deliveries_exporter_status ON deliveries(exporter, status);
 CREATE TABLE IF NOT EXISTS exporters_seen (
     name TEXT PRIMARY KEY,
     first_seen_at TEXT NOT NULL
@@ -60,11 +63,22 @@ class Store:
         with self._lock:
             self._db.close()
 
+    @contextmanager
+    def _tx(self):
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._db.execute("ROLLBACK")
+            raise
+        else:
+            self._db.execute("COMMIT")
+
     # --- 送り先の登録 ---------------------------------------------------------
 
     def register_exporters(self, names_backfill: dict[str, bool]) -> None:
         """設定にある送り先を覚える。新しく足された送り先は、backfill なら過去分も積む。"""
-        with self._lock, self._db:
+        with self._lock, self._tx():
             for name, backfill in names_backfill.items():
                 cur = self._db.execute(
                     "INSERT OR IGNORE INTO exporters_seen(name, first_seen_at) VALUES (?, ?)",
@@ -80,7 +94,7 @@ class Store:
                         window_sec: float, tolerance_kg: float) -> Measurement | None:
         """重複でなければ保存し、送り先ごとの送信待ちを積む。重複なら None。"""
         since = (m.measured_at - timedelta(seconds=window_sec)).isoformat()
-        with self._lock, self._db:
+        with self._lock, self._tx():
             recent = self._db.execute(
                 "SELECT frame_counter, weight_kg, profile_id FROM measurements "
                 "WHERE measured_at >= ? ORDER BY measured_at DESC", (since,)).fetchall()
@@ -106,9 +120,15 @@ class Store:
                    window_sec: float, tolerance_kg: float) -> Measurement | None:
         """体重計にたまっていた記録を保存する。その時刻の前後に同じ人の同じ体重があれば None。"""
         t = m.measured_at.timestamp()
-        with self._lock, self._db:
+        # タイムゾーン差を考慮して前後 1 日の余裕を持たせ、インデックスで粗く絞ってから厳密比較する
+        margin = timedelta(seconds=window_sec + 86400)
+        lo = (m.measured_at - margin).isoformat()
+        hi = (m.measured_at + margin).isoformat()
+        with self._lock, self._tx():
             for r in self._db.execute(
-                    "SELECT measured_at, weight_kg FROM measurements WHERE profile_id IS ?", (m.profile_id,)):
+                    "SELECT measured_at, weight_kg FROM measurements "
+                    "WHERE measured_at BETWEEN ? AND ? AND profile_id IS ?",
+                    (lo, hi, m.profile_id)):
                 if (abs(datetime.fromisoformat(r["measured_at"]).timestamp() - t) <= window_sec
                         and abs(r["weight_kg"] - m.weight_kg) <= tolerance_kg):
                     return None
@@ -133,7 +153,7 @@ class Store:
         return due
 
     def mark_done(self, measurement_id: int, exporter: str) -> None:
-        with self._lock, self._db:
+        with self._lock, self._tx():
             self._db.execute(
                 "UPDATE deliveries SET status='done', delivered_at=?, attempts=attempts+1, last_error=NULL "
                 "WHERE measurement_id=? AND exporter=?", (_now().isoformat(), measurement_id, exporter))
@@ -141,7 +161,7 @@ class Store:
     def mark_failed(self, measurement_id: int, exporter: str, error: str,
                     base_sec: float = 30, max_sec: float = 3600) -> float:
         """失敗を記録し、次に試すまでの秒数（30 秒から倍々、最大 1 時間）を返す。"""
-        with self._lock, self._db:
+        with self._lock, self._tx():
             row = self._db.execute(
                 "SELECT attempts FROM deliveries WHERE measurement_id=? AND exporter=?",
                 (measurement_id, exporter)).fetchone()
@@ -156,7 +176,7 @@ class Store:
 
     def retry_now(self) -> None:
         """待ち時間を無視して、未送信を全部すぐ試す（スリープ復帰後やトレイの操作から）。"""
-        with self._lock, self._db:
+        with self._lock, self._tx():
             self._db.execute("UPDATE deliveries SET next_attempt_at=? WHERE status='pending'",
                              (_now().isoformat(),))
 

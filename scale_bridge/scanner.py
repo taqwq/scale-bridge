@@ -44,10 +44,10 @@ class ScanSupervisor:
     def _callback(self, device: BLEDevice, adv: AdvertisementData) -> None:
         self._last_any = time.monotonic()
         self._count += 1
-        self.status.last_any_adv = datetime.now().astimezone()
+        now = datetime.now().astimezone()
+        self.status.last_any_adv = now
         try:
-            self.on_adv(device.address, adv.rssi, adv.local_name, adv.service_data,
-                        datetime.now().astimezone())
+            self.on_adv(device.address, adv.rssi, adv.local_name, adv.service_data, now)
         except Exception:
             log.exception("電波の処理で例外")
 

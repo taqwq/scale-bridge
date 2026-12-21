@@ -26,6 +26,12 @@ class WebhookExporter(Exporter):
             raise ValueError(f"送り先 {self.name}: url が要ります")
         self.url = self.options["url"]
         self.headers = self.options.get("headers", {})
+        self._session: aiohttp.ClientSession | None = None
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+        return self._session
 
     async def send(self, m: Measurement) -> None:
         payload = {
@@ -34,8 +40,12 @@ class WebhookExporter(Exporter):
             "weight_kg": m.weight_kg,
             "profile_id": m.profile_id,
         }
-        timeout = aiohttp.ClientTimeout(total=30)
-        async with aiohttp.ClientSession(timeout=timeout) as s:
-            async with s.post(self.url, json=payload, headers=self.headers) as r:
-                if not 200 <= r.status < 300:
-                    raise RuntimeError(f"HTTP {r.status}: {(await r.text())[:200]}")
+        session = self._get_session()
+        async with session.post(self.url, json=payload, headers=self.headers) as r:
+            if not 200 <= r.status < 300:
+                raise RuntimeError(f"HTTP {r.status}: {(await r.text())[:200]}")
+
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+            self._session = None

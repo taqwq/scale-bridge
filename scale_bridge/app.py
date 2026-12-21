@@ -14,7 +14,7 @@ import logging
 import msvcrt
 import sys
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
+from typing import TextIO
 
 from . import config as config_mod
 from .config import ROOT, Config
@@ -28,7 +28,7 @@ from .store import Store
 log = logging.getLogger("scale_bridge")
 
 
-def setup_logging(cfg: Config, console: bool) -> Path:
+def setup_logging(cfg: Config, console: bool) -> TextIO:
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
     path = cfg.log_dir / "scale-bridge.log"
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -46,10 +46,10 @@ def setup_logging(cfg: Config, console: bool) -> Path:
         logging.getLogger(noisy).setLevel(logging.WARNING)
     # 復号に失敗した電波の警告は decoder 側で出すので、xiaomi_ble の分は抑える
     logging.getLogger("xiaomi_ble.parser").setLevel(logging.ERROR)
-    # Python ごと落ちたときの手がかりを残す
+    # Python ごと落ちたときの手がかりを残す（呼び出し側で終了まで保持して閉じる）
     crash = (cfg.log_dir / "crash.log").open("a", encoding="utf-8")
     faulthandler.enable(crash)
-    return path
+    return crash
 
 
 def single_instance(cfg: Config):
@@ -59,6 +59,7 @@ def single_instance(cfg: Config):
     try:
         msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
     except OSError:
+        f.close()
         return None
     return f
 
@@ -93,15 +94,18 @@ async def run(cfg: Config, use_tray: bool) -> None:
             dispatcher.wake()
 
     offline = None
-    if token := cfg.sections["scale"].get("token"):
-        offline = OfflineSync(lambda: fetch(cfg.scale.mac, bytes.fromhex(token)), on_records)
+    if cfg.scale.token:
+        token = cfg.scale.token
+        offline = OfflineSync(lambda: fetch(cfg.scale.mac, token), on_records)
 
     def on_adv(address, rssi, name, service_data, received_at):
-        if address.upper() == cfg.scale.mac:
-            status.last_scale_adv = received_at
-        m = decoder.decode(address, rssi, name, service_data, received_at)
+        addr = address.upper()
+        if addr != cfg.scale.mac:
+            return
+        status.last_scale_adv = received_at
+        m = decoder.decode(addr, rssi, name, service_data, received_at)
         status.key_failures = decoder.key_failures
-        if offline and address.upper() == cfg.scale.mac:
+        if offline:
             offline.saw_scale(weight=m is not None)
         if m is None:
             return
@@ -171,10 +175,12 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = config_mod.load()
-    setup_logging(cfg, console=args.no_tray)
+    crash = setup_logging(cfg, console=args.no_tray)
     lock = single_instance(cfg)
     if lock is None:
         log.info("すでに動いているので終わります")
+        faulthandler.disable()
+        crash.close()
         return 0
     try:
         asyncio.run(run(cfg, use_tray=not args.no_tray))
@@ -183,4 +189,8 @@ def main() -> int:
     except Exception:
         log.exception("起動できませんでした")
         return 1
+    finally:
+        lock.close()
+        faulthandler.disable()
+        crash.close()
     return 0

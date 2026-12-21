@@ -111,6 +111,12 @@ def test_wrong_key_sends_no_command():
     assert scale.commands == []
 
 
+def test_describe_handles_truncated_event():
+    truncated = bytes([0, 0, 0, 0, 7, 6, 1, 0, 2, 1, 0])  # 引数 2 個と宣言して途中で切れている
+    out = of.describe(truncated)
+    assert "siid=6" in out
+
+
 def m(t, kg, frame=-1, who=1):
     return Measurement(measured_at=t, weight_kg=kg, profile_id=who, frame_counter=frame)
 
